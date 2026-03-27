@@ -1,0 +1,542 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Hand-Controlled AI Particles</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background-color: #000;
+            font-family: 'Inter', sans-serif;
+            color: white;
+        }
+        #canvas-container {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 1;
+        }
+        #video-input {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            width: 160px;
+            height: 120px;
+            transform: scaleX(-1);
+            border-radius: 8px;
+            opacity: 0.5;
+            z-index: 2;
+            border: 1px solid rgba(255,255,255,0.3);
+        }
+        #ui-layer {
+            position: absolute;
+            bottom: 30px;
+            left: 0;
+            width: 100%;
+            display: flex;
+            justify-content: center;
+            gap: 20px;
+            z-index: 10;
+            pointer-events: none; /* Let clicks pass through if needed, but we use hand tracking */
+        }
+        .mode-btn {
+            background: rgba(255, 255, 255, 0.1);
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            padding: 10px 20px;
+            border-radius: 20px;
+            font-size: 14px;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+            transition: all 0.3s ease;
+            position: relative;
+            overflow: hidden;
+        }
+        .mode-btn.active {
+            background: rgba(255, 255, 255, 0.9);
+            color: black;
+            box-shadow: 0 0 20px rgba(255, 255, 255, 0.5);
+        }
+        .mode-btn::after {
+            content: '';
+            position: absolute;
+            bottom: 0;
+            left: 0;
+            height: 3px;
+            width: 0%;
+            background: #00ff88;
+            transition: width 0.2s;
+        }
+        .mode-btn.hovered::after {
+            width: 100%;
+        }
+        #loading {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            font-size: 24px;
+            font-weight: 300;
+            z-index: 20;
+            pointer-events: none;
+        }
+        #cursor {
+            position: absolute;
+            width: 20px;
+            height: 20px;
+            border: 2px solid #00ff88;
+            border-radius: 50%;
+            transform: translate(-50%, -50%);
+            pointer-events: none;
+            z-index: 100;
+            display: none;
+            box-shadow: 0 0 10px #00ff88;
+        }
+        .instruction {
+            position: absolute;
+            top: 20px;
+            right: 20px;
+            text-align: right;
+            z-index: 5;
+            pointer-events: none;
+        }
+        .instruction h1 {
+            margin: 0;
+            font-size: 1.2rem;
+            font-weight: 700;
+            background: linear-gradient(45deg, #fff, #aaa);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+        .instruction p {
+            margin: 5px 0 0;
+            font-size: 0.8rem;
+            color: #ccc;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="loading">Initializing AI & 3D Engine...</div>
+    
+    <video id="video-input" playsinline></video>
+    <div id="canvas-container"></div>
+    
+    <div id="cursor"></div>
+
+    <div class="instruction">
+        <h1>Particle Control</h1>
+        <p>🖐 Move hand to rotate & color</p>
+        <p>🤏 Pinch to expand/contract</p>
+        <p>👆 Hover buttons to switch</p>
+    </div>
+
+    <div id="ui-layer">
+        <div class="mode-btn active" id="btn-cloud">Cloud</div>
+        <div class="mode-btn" id="btn-heart">Heart</div>
+        <div class="mode-btn" id="btn-flower">Flower</div>
+        <div class="mode-btn" id="btn-saturn">Saturn</div>
+        <div class="mode-btn" id="btn-fireworks">Fireworks</div>
+    </div>
+
+    <!-- Three.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <!-- MediaPipe -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <script>
+        // --- CONFIGURATION ---
+        const PARTICLE_COUNT = 15000;
+        const PARTICLE_SIZE = 0.15;
+        const CAM_Z = 30;
+        
+        // --- STATE ---
+        let currentMode = 'cloud';
+        let targetPositions = [];
+        let particles;
+        let geometry;
+        let material;
+        let scene, camera, renderer;
+        let time = 0;
+        
+        // Hand State
+        let handX = 0.5; // 0 to 1
+        let handY = 0.5; // 0 to 1
+        let pinchDistance = 0; // 0 to 1
+        let isHandPresent = false;
+        let cursorX = 0;
+        let cursorY = 0;
+
+        // --- THREE.JS SETUP ---
+        function initThree() {
+            const container = document.getElementById('canvas-container');
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x000000, 0.02);
+
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.z = CAM_Z;
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(window.devicePixelRatio);
+            container.appendChild(renderer.domElement);
+
+            // Create Particles
+            geometry = new THREE.BufferGeometry();
+            const positions = new Float32Array(PARTICLE_COUNT * 3);
+            const colors = new Float32Array(PARTICLE_COUNT * 3);
+            const sizes = new Float32Array(PARTICLE_COUNT);
+
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                positions[i * 3] = (Math.random() - 0.5) * 50;
+                positions[i * 3 + 1] = (Math.random() - 0.5) * 50;
+                positions[i * 3 + 2] = (Math.random() - 0.5) * 50;
+
+                colors[i * 3] = 1;
+                colors[i * 3 + 1] = 1;
+                colors[i * 3 + 2] = 1;
+                
+                sizes[i] = Math.random();
+            }
+
+            geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+            geometry.setAttribute('size', new THREE.BufferAttribute(sizes, 1));
+
+            // Shader Material for nice glow
+            const vertexShader = `
+                attribute float size;
+                varying vec3 vColor;
+                void main() {
+                    vColor = color;
+                    vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+                    gl_PointSize = size * (300.0 / -mvPosition.z);
+                    gl_Position = projectionMatrix * mvPosition;
+                }
+            `;
+
+            const fragmentShader = `
+                varying vec3 vColor;
+                void main() {
+                    float r = distance(gl_PointCoord, vec2(0.5, 0.5));
+                    if (r > 0.5) discard;
+                    float glow = 1.0 - (r * 2.0);
+                    glow = pow(glow, 1.5);
+                    gl_FragColor = vec4(vColor, glow);
+                }
+            `;
+
+            material = new THREE.ShaderMaterial({
+                uniforms: {},
+                vertexShader: vertexShader,
+                fragmentShader: fragmentShader,
+                blending: THREE.AdditiveBlending,
+                depthTest: false,
+                transparent: true,
+                vertexColors: true
+            });
+
+            particles = new THREE.Points(geometry, material);
+            scene.add(particles);
+
+            // Initialize Targets
+            generateTargets();
+
+            window.addEventListener('resize', onWindowResize, false);
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        // --- SHAPE GENERATORS ---
+        const targets = {
+            cloud: [],
+            heart: [],
+            flower: [],
+            saturn: [],
+            fireworks: []
+        };
+
+        function generateTargets() {
+            // Cloud (Random)
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                targets.cloud.push(
+                    (Math.random() - 0.5) * 30,
+                    (Math.random() - 0.5) * 30,
+                    (Math.random() - 0.5) * 30
+                );
+            }
+
+            // Heart
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                const t = Math.random() * Math.PI * 2;
+                const u = Math.random() * Math.PI; // Sphere distribution base
+                
+                // Heart formula
+                // x = 16sin^3(t)
+                // y = 13cos(t) - 5cos(2t) - 2cos(3t) - cos(4t)
+                // z = thickness
+                
+                // Let's use a parametric surface for 3D heart
+                // x = 16 sin^3 t sin u
+                // y = (13 cos t - 5 cos 2t - 2 cos 3t - cos 4t) sin u
+                // z = 6 cos u
+                
+                // Simplified 2D extrusion
+                const x = 16 * Math.pow(Math.sin(t), 3);
+                const y = 13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t);
+                const z = (Math.random() - 0.5) * 10;
+                
+                const scale = 0.5;
+                targets.heart.push(x * scale, y * scale, z);
+            }
+
+            // Flower (Phyllotaxis)
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                const angle = i * 137.5 * (Math.PI / 180);
+                const r = 0.3 * Math.sqrt(i);
+                const x = r * Math.cos(angle);
+                const y = r * Math.sin(angle);
+                const z = (Math.random() - 0.5) * 5 * (1 - r/20); // Taper z
+                
+                targets.flower.push(x, y, z);
+            }
+
+            // Saturn
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                // 70% Ring, 30% Planet
+                if (Math.random() > 0.3) {
+                    // Ring
+                    const angle = Math.random() * Math.PI * 2;
+                    const r = 10 + Math.random() * 8;
+                    const x = r * Math.cos(angle);
+                    const z = r * Math.sin(angle);
+                    const y = (Math.random() - 0.5) * 0.5;
+                    targets.saturn.push(x, y, z);
+                } else {
+                    // Planet
+                    const u = Math.random();
+                    const v = Math.random();
+                    const theta = 2 * Math.PI * u;
+                    const phi = Math.acos(2 * v - 1);
+                    const r = 6;
+                    const x = r * Math.sin(phi) * Math.cos(theta);
+                    const y = r * Math.sin(phi) * Math.sin(theta);
+                    const z = r * Math.cos(phi);
+                    targets.saturn.push(x, y, z);
+                }
+            }
+
+            // Fireworks (Sphere burst)
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                const u = Math.random();
+                const v = Math.random();
+                const theta = 2 * Math.PI * u;
+                const phi = Math.acos(2 * v - 1);
+                const r = 15 * Math.cbrt(Math.random()); // Uniform sphere volume
+                const x = r * Math.sin(phi) * Math.cos(theta);
+                const y = r * Math.sin(phi) * Math.sin(theta);
+                const z = r * Math.cos(phi);
+                targets.fireworks.push(x, y, z);
+            }
+        }
+
+        // --- ANIMATION LOOP ---
+        function animate() {
+            requestAnimationFrame(animate);
+            time += 0.01;
+
+            const positions = geometry.attributes.position.array;
+            const colors = geometry.attributes.color.array;
+            
+            // Determine target based on mode
+            const currentTarget = targets[currentMode];
+
+            // Interaction Factors
+            // Pinch distance: 0 (closed) to 1 (open). 
+            // We want pinch (small distance) to contract, open to expand? 
+            // Or pinch to explode? Let's say Pinch = 0.05 -> Contract, Open = 0.5 -> Normal.
+            // Let's map pinchDistance (0..1) to an expansion scalar.
+            // Normal = 1.0. 
+            // If pinch < 0.1 -> 0.1 (Implode)
+            // If pinch > 0.5 -> 1.5 (Explode)
+            
+            let expansion = 1.0;
+            if (isHandPresent) {
+                expansion = 0.5 + (pinchDistance * 2.0); // Map 0..1 to 0.5..2.5
+            }
+
+            // Rotation based on hand X
+            if (isHandPresent) {
+                particles.rotation.y += (handX - 0.5) * 0.1;
+                particles.rotation.x += (handY - 0.5) * 0.1;
+            } else {
+                particles.rotation.y += 0.002;
+            }
+
+            // Color Base
+            const hue = isHandPresent ? handX : (time * 0.1) % 1;
+            const colorObj = new THREE.Color();
+            colorObj.setHSL(hue, 0.8, 0.6);
+
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                const ix = i * 3;
+                const iy = i * 3 + 1;
+                const iz = i * 3 + 2;
+
+                // Target Position
+                let tx = currentTarget[ix] * expansion;
+                let ty = currentTarget[iy] * expansion;
+                let tz = currentTarget[iz] * expansion;
+
+                // Add some noise/motion
+                if (currentMode === 'fireworks') {
+                    // Explode outward
+                    tx += Math.sin(time * 2 + i) * 0.5;
+                    ty += Math.cos(time * 2 + i) * 0.5;
+                } else if (currentMode === 'cloud') {
+                    ty += Math.sin(time + positions[ix] * 0.1) * 0.05;
+                }
+
+                // Lerp current to target
+                // Speed depends on distance
+                positions[ix] += (tx - positions[ix]) * 0.05;
+                positions[iy] += (ty - positions[iy]) * 0.05;
+                positions[iz] += (tz - positions[iz]) * 0.05;
+
+                // Update Colors
+                // Mix base color with some variation
+                colors[ix] = colorObj.r + (Math.random() - 0.5) * 0.1;
+                colors[iy] = colorObj.g + (Math.random() - 0.5) * 0.1;
+                colors[iz] = colorObj.b + (Math.random() - 0.5) * 0.1;
+            }
+
+            geometry.attributes.position.needsUpdate = true;
+            geometry.attributes.color.needsUpdate = true;
+
+            renderer.render(scene, camera);
+        }
+
+        // --- MEDIAPIPE SETUP ---
+        const videoElement = document.getElementById('video-input');
+        const cursor = document.getElementById('cursor');
+        const buttons = document.querySelectorAll('.mode-btn');
+
+        function onResults(results) {
+            document.getElementById('loading').style.display = 'none';
+            
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                isHandPresent = true;
+                const landmarks = results.multiHandLandmarks[0];
+
+                // 1. Calculate Hand Position (Index Finger Tip)
+                // MediaPipe coords are normalized [0,1]. X is inverted for mirror effect.
+                const indexTip = landmarks[8];
+                const thumbTip = landmarks[4];
+                
+                // Mirror X
+                const rawX = 1.0 - indexTip.x;
+                const rawY = indexTip.y;
+
+                // Smooth hand position
+                handX += (rawX - handX) * 0.2;
+                handY += (rawY - handY) * 0.2;
+
+                // Update Cursor UI
+                cursorX = handX * window.innerWidth;
+                cursorY = handY * window.innerHeight;
+                cursor.style.display = 'block';
+                cursor.style.left = cursorX + 'px';
+                cursor.style.top = cursorY + 'px';
+
+                // 2. Calculate Pinch Distance
+                // Euclidean distance between Index (8) and Thumb (4)
+                // We use 3D coords for better accuracy if available, but 2D is fine here
+                const dx = indexTip.x - thumbTip.x;
+                const dy = indexTip.y - thumbTip.y;
+                const dist = Math.sqrt(dx*dx + dy*dy);
+                
+                // Normalize distance roughly. 
+                // 0.02 is touching, 0.2 is wide open usually.
+                const normDist = Math.min(Math.max((dist - 0.02) / 0.15, 0), 1);
+                pinchDistance += (normDist - pinchDistance) * 0.2; // Smooth
+
+                // 3. Check UI Interactions
+                checkButtonHover();
+
+            } else {
+                isHandPresent = false;
+                cursor.style.display = 'none';
+                // Slowly reset pinch
+                pinchDistance += (0.5 - pinchDistance) * 0.05;
+            }
+        }
+
+        function checkButtonHover() {
+            buttons.forEach(btn => {
+                const rect = btn.getBoundingClientRect();
+                // Check collision with cursor
+                if (cursorX >= rect.left && cursorX <= rect.right &&
+                    cursorY >= rect.top && cursorY <= rect.bottom) {
+                    
+                    // Hover effect
+                    btn.classList.add('hovered');
+                    
+                    // Select if "clicked" (pinched) or just hover for a duration?
+                    // Let's use simple hover trigger with debounce or just immediate for fun
+                    if (currentMode !== btn.id.replace('btn-', '')) {
+                        setMode(btn.id.replace('btn-', ''));
+                    }
+                } else {
+                    btn.classList.remove('hovered');
+                }
+            });
+        }
+
+        function setMode(mode) {
+            currentMode = mode;
+            // Update UI
+            buttons.forEach(b => b.classList.remove('active'));
+            document.getElementById('btn-' + mode).classList.add('active');
+        }
+
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+
+        hands.onResults(onResults);
+
+        const cameraUtils = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 640,
+            height: 480
+        });
+
+        // --- START ---
+        initThree();
+        animate();
+        cameraUtils.start();
+
+    </script>
+</body>
+</html>
